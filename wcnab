@@ -1,0 +1,997 @@
+#!/usr/bin/env perl
+use strict;
+use warnings;
+use Getopt::Long qw(GetOptions);
+use Time::HiRes qw(time sleep);
+use Time::Piece;
+use Time::Local qw(timelocal);
+use File::Path qw(make_path);
+use POSIX qw(WNOHANG);
+
+# Manual: wcnab.1 in this directory. Update that page in the same change as this program.
+#
+# Capture one frame, or a timed series, from a V4L2 camera.
+#
+# Series intervals are limited to 0.1s through 3600s. A scaled series starts
+# at --initial and ends at --final. The gap that begins at progress p
+# (0 at the first frame, 1 at the end of --duration) is:
+#   linear    start + (end-start) * p
+#   log       start + (end-start) * ln(1 + p*(e-1))
+#   backoff   start, then double each gap, capped at end
+# The log curve grows the gap faster early than a straight line, so the run
+# backs off sooner. With --count and no --duration, p is the gap number
+# divided by the number of gaps minus one, so the first gap is --initial and
+# the last gap is --final.
+#
+# This Broadcom FaceTime HD driver exposes brightness, contrast, saturation,
+# hue, and automatic white balance. It has no focus control and no exposure
+# or gain control. The sensor firmware may still change exposure on its own.
+
+use constant MIN_INTERVAL  => 0.1;
+use constant MAX_INTERVAL  => 3600;
+use constant MAX_FRAMES    => 100_000;
+use constant MAX_ENCODERS  => 8;
+use constant JPEG_QUALITY  => 95;
+use constant GRID_X        => 64;
+use constant GRID_Y        => 36;
+# Gaps longer than this release the camera instead of streaming the whole time.
+use constant RELEASE_AFTER => 2;
+# Still scenes sit near a couple of luma counts. Below this, a frame is noise.
+use constant MOTION_FLOOR  => 3;
+
+my %opt = (
+    device => "/dev/video0",
+    output => "frame.jpg",
+    dir    => "frames",
+    warmup => 1,
+);
+
+Getopt::Long::Configure("bundling", "no_ignore_case");
+GetOptions(
+    "device=s"   => \$opt{device},
+    "output|o=s" => \$opt{output},
+    "dir=s"      => \$opt{dir},
+    "rate=f"     => \$opt{rate},
+    "every=s"    => \$opt{every},
+    "initial=s"  => \$opt{initial},
+    "final=s"    => \$opt{final},
+    "spacing=s"  => \$opt{spacing},
+    "duration=s" => \$opt{duration},
+    "count=i"    => \$opt{count},
+    "warmup=f"   => \$opt{warmup},
+    "width=i"    => \$opt{width},
+    "height=i"   => \$opt{height},
+    "no-awb"     => \$opt{no_awb},
+    "png"        => \$opt{png},
+    "sentry"     => \$opt{sentry},
+    "train=i"    => \$opt{train},
+    "until=s"    => \$opt{until},
+    "plan"       => \$opt{plan},
+    "list"       => \$opt{list},
+    "help|h"     => \$opt{help},
+) or die usage();
+
+die usage() if $opt{help};
+
+if ($opt{sentry}) {
+    die "sentry cannot be combined with --initial, --final, or --spacing\n"
+        if defined $opt{initial} || defined $opt{final} || defined $opt{spacing};
+    # White balance drift would look like motion.
+    $opt{no_awb} = 1;
+    $opt{every} = "3" unless defined $opt{every} || defined $opt{rate};
+    $opt{train} //= 50;
+}
+$opt{output} = "frame.png" if $opt{png} && $opt{output} eq "frame.jpg";
+die "--train requires --sentry\n" if defined $opt{train} && !$opt{sentry};
+die "--until requires --sentry\n" if defined $opt{until} && !$opt{sentry};
+
+STDOUT->autoflush(1);
+STDERR->autoflush(1);
+
+die "warmup must be >= 0\n" if $opt{warmup} < 0;
+
+my $scaled = defined $opt{initial} || defined $opt{final} || defined $opt{spacing};
+my $fixed  = defined $opt{rate} || defined $opt{every};
+my $series = $fixed || $scaled || $opt{sentry} || defined $opt{duration} || defined $opt{count};
+die "a series needs an interval (--every, --rate, or --initial/--final/--spacing)\n"
+    if ($opt{plan} || defined $opt{duration} || defined $opt{count}) && !$fixed && !$scaled;
+
+my $fps = 30;
+if (-e $opt{device}) {
+    $fps = camera_fps($opt{device}) unless $opt{plan} && !$opt{list};
+}
+elsif (!$opt{plan} && !$opt{list}) {
+    die "camera device not found: $opt{device}\n";
+}
+
+if ($opt{list}) {
+    die "camera device not found: $opt{device}\n" unless -e $opt{device};
+    my ($width, $height) = resolve_size(\%opt);
+    print "device $opt{device}\n";
+    print "size ${width}x${height}\n";
+    print "fps $fps\n";
+    print "interval limits ", MIN_INTERVAL, "s .. ", MAX_INTERVAL, "s\n";
+    print slurp("v4l2-ctl", "-d", $opt{device}, "--list-ctrls");
+    exit 0;
+}
+
+my $schedule = $series ? build_schedule(\%opt, $fps) : undef;
+if ($opt{plan}) {
+    die "--plan needs a series\n" unless $schedule;
+    print_plan($schedule);
+    exit 0;
+}
+
+my ($width, $height) = resolve_size(\%opt);
+my @controls = apply_controls($opt{device}, $opt{no_awb});
+run_cmd(
+    "v4l2-ctl", "-d", $opt{device},
+    "--set-fmt-video=width=${width},height=${height},pixelformat=YUYV",
+);
+
+my $stop = 0;
+local $SIG{INT} = local $SIG{TERM} = sub { $stop = 1 };
+
+die "$opt{dir} already has files\n" if $series && series_dir_busy($opt{dir});
+
+my $cam = {
+    device => $opt{device},
+    width  => $width,
+    height => $height,
+    fps    => $fps,
+};
+open_cam($cam);
+
+my $manifest;
+my $saved = 0;
+eval {
+    if ($series) {
+        $manifest = open_series($opt{dir}, $cam, $schedule, \@controls);
+        $saved = $schedule->{sentry}
+            ? capture_sentry($cam, $opt{dir}, $schedule, $opt{warmup}, $manifest, \$stop)
+            : capture_series($cam, $opt{dir}, $schedule, $opt{warmup}, $manifest, \$stop);
+    }
+    else {
+        discard_until($cam, $opt{warmup}, \$stop);
+        die "stopped during warmup\n" if $stop;
+        my $frame = read_frame($cam->{pipe}, $width * $height * 3, \$stop)
+            or die "camera closed before a frame arrived\n";
+        encode_image($opt{output}, $width, $height, $frame) or die "image encode failed: $opt{output}\n";
+        $saved = 1;
+        print "$opt{output} ${width}x${height}\n";
+    }
+};
+my $error = $@;
+eval { finish_encoders() if $series };
+$error ||= $@;
+if ($error && $cam->{errlog} && open(my $eh, "<", $cam->{errlog})) {
+    local $/;
+    my $txt = <$eh>;
+    warn $txt if defined $txt && $txt ne "";
+}
+close_cam($cam);
+die $error if $error;
+
+if ($series) {
+    print "saved $saved frame(s) in $opt{dir}\n";
+    print "manifest $opt{dir}/manifest.tsv\n";
+}
+exit 0;
+
+sub usage {
+    return <<'END';
+Usage:
+  wcnab [--device PATH] [--output FILE] [--warmup SECONDS] [--no-awb] [--png]
+  wcnab --every SPEC|--rate HZ (--duration SPEC|--count N) [--dir DIR] [--png]
+  wcnab --initial SPEC --final SPEC --spacing linear|log|backoff
+        (--duration SPEC|--count N) [--dir DIR] [--png]
+  wcnab --sentry [--every SPEC] [--train N] --until SPEC [--dir DIR] [--png]
+  wcnab --plan [series options]
+
+Single frame (default) writes ./frame.jpg at 95% JPEG quality.
+Pass --png for a lossless PNG instead. A series writes numbered frames
+and manifest.tsv under ./frames.
+Intervals, including both ends of a scaled series, must be from 0.1s through
+3600s. SPEC is a number of seconds, or a number with s, m, or h (5s, 2m, 1h).
+
+  --every 0.1|5s|1h     Fixed seconds between frames.
+  --rate HZ             Fixed frames per second. 10 is every 0.1s.
+  --initial SPEC        Gap after the first frame.
+  --final SPEC          Gap the schedule reaches at the end of the run.
+  --spacing linear      Gap grows in a straight line from initial to final.
+  --spacing log         Gap grows faster at first, then levels off.
+  --spacing backoff     Double the gap each frame (5, 10, 20, ...) until final.
+  --duration SPEC       Keep frames whose planned time is before this.
+  --count N             Save at most this many frames.
+  --plan                Print the planned times and exit without opening the camera.
+  --png                 Save lossless PNG instead of 95% JPEG.
+  --sentry              Watch for motion. Record --train frames (default 50),
+                        measure the still-scene noise, then keep going.
+                        Frames that do not clear that threshold are written
+                        under DIR/uninteresting. Sentry uses a 3s gap and
+                        turns automatic white balance off.
+  --train N             Training frames for --sentry. Default 50. At least 2.
+  --until 10am|10:00    Stop sentry at the next occurrence of this local time.
+  --warmup SECONDS      Discard frames for this long so the sensor can settle.
+                        Default 1. Used again after the camera is released.
+  --no-awb              Turn automatic white balance off for a dark-room run.
+
+A gap longer than 2 seconds releases the camera, waits, then warms up again
+so the sensor is not streaming for the whole run. Shorter gaps keep the
+stream open. The manifest records planned time and actual time.
+
+Every writable control is set to the driver default before capture.
+Saturation's default is the midpoint of its range. This camera has no
+focus, exposure, or gain control.
+
+Examples:
+  wcnab --every 0.1 --duration 2s --dir burst
+  wcnab --every 1h --count 4 --dir hourly
+  wcnab --plan --initial 5 --final 60 --spacing log --duration 2h
+  wcnab --no-awb --initial 5 --final 60 --spacing backoff --duration 2h --dir glow-run
+  wcnab --sentry --until 10am --dir watch
+  wcnab -o one.png --png
+END
+}
+
+sub build_schedule {
+    my ($opt, $fps) = @_;
+    die "give only one of --every/--rate or --initial/--final/--spacing\n"
+        if ($opt->{rate} || $opt->{every}) && ($opt->{initial} || $opt->{final} || $opt->{spacing});
+    my $until;
+    if (defined $opt->{until}) {
+        die "--until requires --sentry\n" unless $opt->{sentry};
+        $until = parse_until($opt->{until});
+    }
+    die "--train requires --sentry\n" if defined $opt->{train} && !$opt->{sentry};
+    die "a series needs --duration, --count, or --until\n"
+        unless defined $opt->{duration} || defined $opt->{count} || defined $until;
+    if ($opt->{sentry}) {
+        die "train must be >= 2\n" if $opt->{train} < 2;
+        die "--count must be greater than --train\n"
+            if defined $opt->{count} && $opt->{count} <= $opt->{train};
+    }
+    die "count must be >= 1\n" if defined $opt->{count} && $opt->{count} < 1;
+
+    my $duration;
+    if (defined $opt->{duration}) {
+        $duration = parse_duration($opt->{duration});
+        die "duration must be > 0\n" if $duration <= 0;
+    }
+
+    my $mode;
+    my ($start, $end);
+    if (defined $opt->{initial} || defined $opt->{final} || defined $opt->{spacing}) {
+        die "--initial and --final are both required\n"
+            unless defined $opt->{initial} && defined $opt->{final};
+        die "--spacing is required with --initial and --final (linear, log, or backoff)\n"
+            unless defined $opt->{spacing};
+        $mode = lc $opt->{spacing};
+        $mode = "log" if $mode eq "logarithmic";
+        die "spacing must be linear, log, or backoff\n"
+            unless $mode eq "linear" || $mode eq "log" || $mode eq "backoff";
+        $start = parse_duration($opt->{initial});
+        $end   = parse_duration($opt->{final});
+        check_interval($start, $fps, "initial interval");
+        check_interval($end,   $fps, "final interval");
+        die "backoff doubles the gap, so --final must be >= --initial\n"
+            if $mode eq "backoff" && $end + 1e-9 < $start;
+    }
+    else {
+        die "a series needs --every or --rate\n"
+            unless defined $opt->{every} || defined $opt->{rate};
+        die "give --rate or --every, not both\n"
+            if defined $opt->{rate} && defined $opt->{every};
+        die "rate must be > 0\n" if defined $opt->{rate} && $opt->{rate} <= 0;
+        $mode  = "fixed";
+        $start = defined $opt->{every} ? parse_duration($opt->{every}) : 1 / $opt->{rate};
+        check_interval($start, $fps, "interval");
+        $end = $start;
+    }
+
+    return {
+        mode     => $mode,
+        start    => $start,
+        end      => $end,
+        duration => $duration,
+        count    => $opt->{count},
+        sentry   => $opt->{sentry} ? 1 : 0,
+        train    => $opt->{train},
+        until    => $until,
+    };
+}
+
+sub check_interval {
+    my ($interval, $fps, $label) = @_;
+    die sprintf("%s must be from %.1fs through %ds (got %.4fs)\n",
+        $label, MIN_INTERVAL, MAX_INTERVAL, $interval)
+        if $interval < MIN_INTERVAL - 1e-9 || $interval > MAX_INTERVAL + 1e-9;
+    my $fastest = 1 / $fps;
+    die sprintf("%s %.4fs is faster than the camera (%.3f fps)\n", $label, $interval, $fps)
+        if $interval + 1e-9 < $fastest;
+}
+
+sub frame_times {
+    my ($sched) = @_;
+    my @times = (0);
+    my $index = 0;
+    while (1) {
+        last if defined $sched->{count} && @times >= $sched->{count};
+        my $gap = gap_after($sched, $times[-1], $index);
+        my $next = $times[-1] + $gap;
+        last if defined $sched->{duration} && $next >= $sched->{duration} - 1e-9;
+        push @times, $next;
+        die "schedule exceeds " . MAX_FRAMES . " frames; lengthen the interval or shorten the run\n"
+            if @times > MAX_FRAMES;
+        $index++;
+    }
+    return @times;
+}
+
+sub gap_after {
+    my ($sched, $t, $index) = @_;
+    return $sched->{start} if $sched->{mode} eq "fixed";
+    if ($sched->{mode} eq "backoff") {
+        my $gap = $sched->{start} * (2**$index);
+        return $gap < $sched->{end} ? $gap : $sched->{end};
+    }
+    my $p = progress_at($sched, $t, $index);
+    my $fraction = $sched->{mode} eq "log" ? log_fraction($p) : $p;
+    return $sched->{start} + ($sched->{end} - $sched->{start}) * $fraction;
+}
+
+sub progress_at {
+    my ($sched, $t, $index) = @_;
+    if (defined $sched->{duration} && $sched->{duration} > 0) {
+        my $p = $t / $sched->{duration};
+        return $p < 0 ? 0 : ($p > 1 ? 1 : $p);
+    }
+    my $gaps = ($sched->{count} || 2) - 2;
+    return 0 if $gaps < 1;
+    my $p = $index / $gaps;
+    return $p < 0 ? 0 : ($p > 1 ? 1 : $p);
+}
+
+# ln(1 + p*(e-1)) is 0 at p=0 and 1 at p=1, and steeper than a straight line at the start.
+sub log_fraction {
+    my ($p) = @_;
+    return 0 if $p <= 0;
+    return 1 if $p >= 1;
+    return log(1 + $p * (exp(1) - 1));
+}
+
+sub print_plan {
+    my ($sched) = @_;
+    if ($sched->{sentry}) {
+        print "mode\tsentry\n";
+        printf "interval_s\t%.4f\n", $sched->{start};
+        print "train\t$sched->{train}\n";
+        print "format\t", ($opt{png} ? "png" : "jpeg"), "\n";
+        print "jpeg_quality\t", JPEG_QUALITY, "\n" unless $opt{png};
+        print "still_dir\tuninteresting\n";
+        if (defined $sched->{until}) {
+            print "until\t", iso($sched->{until}), "\n";
+            my $left = $sched->{until} - time();
+            $left = 0 if $left < 0;
+            print "estimated_frames\t", $sched->{train} + int($left / $sched->{start}), "\n";
+        }
+        print "duration_s\t", defined $sched->{duration} ? $sched->{duration} : "", "\n";
+        print "count\t", defined $sched->{count} ? $sched->{count} : "", "\n";
+        return;
+    }
+    my @times = frame_times($sched);
+    print "spacing\t$sched->{mode}\n";
+    printf "interval_start_s\t%.4f\n", $sched->{start};
+    printf "interval_end_s\t%.4f\n", $sched->{end};
+    print defined $sched->{duration} ? sprintf("duration_s\t%.4f\n", $sched->{duration}) : "duration_s\t\n";
+    print "frames\t", scalar(@times), "\n";
+    print "index\tt_s\tgap_s\n";
+    for my $i (0 .. $#times) {
+        my $gap = $i == 0 ? 0 : $times[$i] - $times[$i - 1];
+        printf "%d\t%.4f\t%.4f\n", $i, $times[$i], $gap;
+    }
+}
+
+sub parse_duration {
+    my ($spec) = @_;
+    return $1 + 0 if $spec =~ /^\s*(\d+(?:\.\d+)?)\s*$/;
+    return $1 + 0 if $spec =~ /^\s*(\d+(?:\.\d+)?)\s*s(?:ec(?:ond)?s?)?\s*$/i;
+    return $1 * 60 if $spec =~ /^\s*(\d+(?:\.\d+)?)\s*m(?:in(?:ute)?s?)?\s*$/i;
+    return $1 * 3600 if $spec =~ /^\s*(\d+(?:\.\d+)?)\s*h(?:(?:ou)?rs?)?\s*$/i;
+    die "time must look like 0.1, 5s, 2m, or 1h (got $spec)\n";
+}
+
+sub parse_until {
+    my ($spec) = @_;
+    my ($hour, $min, $ampm);
+    if ($spec =~ /^\s*(\d{1,2}):(\d{2})\s*([ap]m)?\s*$/i) {
+        ($hour, $min, $ampm) = ($1 + 0, $2 + 0, $3);
+    }
+    elsif ($spec =~ /^\s*(\d{1,2})\s*([ap]m)\s*$/i) {
+        ($hour, $min, $ampm) = ($1 + 0, 0, $2);
+    }
+    else {
+        die "until must look like 10am, 10:00, or 22:15 (got $spec)\n";
+    }
+    die "minute out of range in --until\n" if $min > 59;
+    if (defined $ampm && $ampm ne "") {
+        die "hour out of range in --until\n" if $hour < 1 || $hour > 12;
+        my $pm = lc($ampm) eq "pm";
+        $hour = 0 if $hour == 12 && !$pm;
+        $hour += 12 if $pm && $hour < 12;
+    }
+    else {
+        die "hour out of range in --until\n" if $hour > 23;
+    }
+    my @now = localtime(time());
+    my $epoch = timelocal(0, $min, $hour, $now[3], $now[4], $now[5]);
+    $epoch += 86400 if $epoch <= time();
+    return $epoch;
+}
+
+sub resolve_size {
+    my ($opt) = @_;
+    if (defined $opt->{width} || defined $opt->{height}) {
+        die "--width and --height must be given together\n"
+            unless defined $opt->{width} && defined $opt->{height};
+        die "width and height must be > 0\n" if $opt->{width} < 1 || $opt->{height} < 1;
+        return ($opt->{width}, $opt->{height});
+    }
+    my $listing = slurp("v4l2-ctl", "-d", $opt->{device}, "--list-framesizes=YUYV");
+    my ($best_w, $best_h, $best_area) = (0, 0, 0);
+    while ($listing =~ /(\d+)x(\d+)/g) {
+        my $area = $1 * $2;
+        next if $area <= $best_area;
+        ($best_w, $best_h, $best_area) = ($1, $2, $area);
+    }
+    die "camera did not report a YUYV frame size\n" if $best_area == 0;
+    return ($best_w, $best_h);
+}
+
+sub camera_fps {
+    my ($device) = @_;
+    my $parm = slurp("v4l2-ctl", "-d", $device, "--get-parm");
+    return $1 / $2 if $parm =~ /Frames per second:\s*[\d.]+\s*\((\d+)\/(\d+)\)/;
+    return $1 + 0 if $parm =~ /Frames per second:\s*([\d.]+)/;
+    return 30;
+}
+
+sub apply_controls {
+    my ($device, $no_awb) = @_;
+    my $listing = slurp("v4l2-ctl", "-d", $device, "--list-ctrls");
+    my @set;
+    my $saw_awb = 0;
+    for my $line (split /\n/, $listing) {
+        next unless $line =~ /^\s*(\S+)\s+0x[0-9a-f]+.*\bdefault=(-?\d+)/i;
+        my ($name, $value) = ($1, $2);
+        next if $line =~ /read-only|write-only|inactive|grabbed/;
+        if ($name eq "white_balance_automatic") {
+            $saw_awb = 1;
+            $value = 0 if $no_awb;
+        }
+        push @set, "$name=$value";
+    }
+    warn "camera has no automatic white balance control\n" if $no_awb && !$saw_awb;
+    if (@set) {
+        run_cmd("v4l2-ctl", "-d", $device, "--set-ctrl=" . join(",", @set));
+    }
+    return @set;
+}
+
+sub ffmpeg_cmd {
+    my ($device, $width, $height, $fps) = @_;
+    my $rate = $fps > 0 ? $fps : 30;
+    return (
+        "ffmpeg", "-hide_banner", "-loglevel", "error",
+        "-fflags", "nobuffer", "-flags", "low_delay",
+        "-f", "v4l2",
+        "-input_format", "yuyv422",
+        "-framerate", $rate,
+        "-video_size", "${width}x${height}",
+        "-i", $device,
+        "-pix_fmt", "rgb24",
+        "-f", "rawvideo",
+        "-",
+    );
+}
+
+sub series_dir_busy {
+    my ($dir) = @_;
+    return 0 unless -e $dir;
+    opendir(my $dh, $dir) or die "cannot read $dir: $!\n";
+    my @entries = grep { $_ ne "." && $_ ne ".." } readdir $dh;
+    closedir $dh;
+    return @entries ? 1 : 0;
+}
+
+sub open_series {
+    my ($dir, $cam, $sched, $controls) = @_;
+    die "$dir already has files\n" if series_dir_busy($dir);
+    make_path($dir) or die "cannot create $dir: $!\n" unless -d $dir;
+    my $planned = $sched->{sentry} ? "" : scalar(frame_times($sched));
+    open(my $fh, ">", "$dir/manifest.tsv") or die "cannot write $dir/manifest.tsv: $!\n";
+    $fh->autoflush(1);
+    print {$fh} "# device\t$cam->{device}\n";
+    print {$fh} "# size\t$cam->{width}x$cam->{height}\n";
+    print {$fh} "# format\t", ($opt{png} ? "png" : "jpeg"), "\n";
+    print {$fh} "# jpeg_quality\t", JPEG_QUALITY, "\n" unless $opt{png};
+    print {$fh} "# spacing\t", ($sched->{sentry} ? "sentry" : $sched->{mode}), "\n";
+    printf {$fh} "# interval_start_s\t%.4f\n", $sched->{start};
+    printf {$fh} "# interval_end_s\t%.4f\n", $sched->{end};
+    print {$fh} "# duration_s\t", defined $sched->{duration} ? $sched->{duration} : "", "\n";
+    print {$fh} "# until\t", defined $sched->{until} ? iso($sched->{until}) : "", "\n";
+    print {$fh} "# train\t", defined $sched->{train} ? $sched->{train} : "", "\n";
+    print {$fh} "# planned_count\t$planned\n";
+    print {$fh} "# controls\t", join(",", @$controls), "\n";
+    print {$fh} "# exposure\tnot available on this driver; firmware may still change it\n";
+    print {$fh} "index\tfile\tt_planned_s\tt_actual_s\tgap_s\tdiff\tclass\tepoch\tiso\n";
+    return $fh;
+}
+
+sub capture_series {
+    my ($cam, $dir, $sched, $warmup, $manifest, $stop) = @_;
+    my @times = frame_times($sched);
+    die "schedule produced no frames\n" unless @times;
+
+    my $settle = discard_until($cam, $warmup, $stop);
+    return 0 if $$stop;
+
+    my $origin = time();
+    my $saved  = 0;
+    my $missed = 0;
+    my $i      = 0;
+    my $total  = scalar @times;
+
+    while ($i < @times && !$$stop) {
+        my $now = time();
+        if ($i + 1 < @times && $now >= $origin + $times[$i + 1]) {
+            $missed++;
+            warn sprintf("missed planned t=%.3fs (%d total)\n", $times[$i], $missed);
+            $i++;
+            next;
+        }
+
+        my $frame = take_frame_at($cam, $origin + $times[$i], $warmup, \$settle, $stop, $i == 0);
+        if (!defined $frame) {
+            last if $$stop;
+            die "camera closed after $saved frame(s)\n";
+        }
+        $now = time();
+        $saved++;
+        my $planned = $times[$i];
+        my $actual  = $now - $origin;
+        my $gap     = $i == 0 ? 0 : $times[$i] - $times[$i - 1];
+        my $rel = write_saved_frame(
+            dir => $dir, index => $saved, rgb => $frame,
+            width => $cam->{width}, height => $cam->{height},
+            manifest => $manifest, planned => $planned, actual => $actual,
+            gap => $gap, class => "frame", now => $now,
+        );
+        printf "saved %d/%d t=%.2fs gap=%.2fs %s\n", $saved, $total, $actual, $gap, $rel;
+        $i++;
+    }
+    print "stopped early, saved $saved of $total\n" if $$stop;
+    finish_encoders();
+    return $saved;
+}
+
+sub capture_sentry {
+    my ($cam, $dir, $sched, $warmup, $manifest, $stop) = @_;
+    my $interval = $sched->{start};
+    my $train = $sched->{train};
+    my $settle = discard_until($cam, $warmup, $stop);
+    return 0 if $$stop;
+
+    my $origin = time();
+    my $deadline = $origin;
+    my $saved = 0;
+    my $prev;
+    my @diffs;
+
+    while ($saved < $train && !$$stop && !sentry_done($sched, $origin, $saved)) {
+        $deadline = skip_late_slots($deadline, $interval, $sched, $origin, $saved, $stop);
+        last if $$stop || sentry_done($sched, $origin, $saved);
+        my $got = read_saved_sample($cam, $deadline, $warmup, \$settle, $stop, $saved == 0);
+        last if $$stop && !$got;
+        die "camera closed during training after $saved frame(s)\n" unless $got;
+        my ($frame, $now) = @$got;
+        my $grid = luma_grid($frame, $cam->{width}, $cam->{height});
+        my $diff;
+        if ($prev) {
+            $diff = grid_diff($prev, $grid);
+            push @diffs, $diff;
+        }
+        $prev = $grid;
+        $saved++;
+        my $rel = write_saved_frame(
+            dir => $dir, index => $saved, rgb => $frame,
+            width => $cam->{width}, height => $cam->{height},
+            manifest => $manifest, planned => $deadline - $origin,
+            actual => $now - $origin, gap => $saved == 1 ? 0 : $interval,
+            diff => $diff, class => "training", now => $now,
+        );
+        printf "training %d/%d t=%.2fs %s\n", $saved, $train, $now - $origin, $rel;
+        $deadline += $interval;
+    }
+
+    if ($$stop || @diffs < 1) {
+        finish_encoders();
+        print "stopped during training, saved $saved frame(s)\n" if $$stop;
+        return $saved;
+    }
+
+    my ($median, $sigma, $threshold) = motion_threshold(@diffs);
+    printf "training diff median %.3f sigma %.3f threshold %.3f\n", $median, $sigma, $threshold;
+    my $hot = grep { $_ >= $threshold } @diffs;
+    print "training steps over threshold: $hot of " . scalar(@diffs) . "\n";
+    warn "training was not still; the motion threshold is high and may hide later motion\n"
+        if $median > 12;
+    printf {$manifest} "# motion_threshold\t%.3f\n", $threshold;
+    printf {$manifest} "# train_diff_median\t%.3f\n", $median;
+    printf {$manifest} "# train_diff_sigma\t%.3f\n", $sigma;
+    print "sentry until ", iso($sched->{until}), "\n" if defined $sched->{until};
+    print "still frames go to $dir/uninteresting\n";
+
+    while (!$$stop && !sentry_done($sched, $origin, $saved)) {
+        $deadline = skip_late_slots($deadline, $interval, $sched, $origin, $saved, $stop);
+        last if $$stop || sentry_done($sched, $origin, $saved);
+        my $got = read_saved_sample($cam, $deadline, $warmup, \$settle, $stop, 0);
+        last if $$stop && !$got;
+        die "camera closed during sentry after $saved frame(s)\n" unless $got;
+        my ($frame, $now) = @$got;
+        my $grid = luma_grid($frame, $cam->{width}, $cam->{height});
+        my $diff = grid_diff($prev, $grid);
+        $prev = $grid;
+        my $class = $diff + 1e-9 >= $threshold ? "motion" : "still";
+        $saved++;
+        my $rel = write_saved_frame(
+            dir => $dir, index => $saved, rgb => $frame,
+            width => $cam->{width}, height => $cam->{height},
+            manifest => $manifest, planned => $deadline - $origin,
+            actual => $now - $origin, gap => $interval,
+            diff => $diff, class => $class, now => $now,
+        );
+        printf "sentry %s diff=%.2f t=%.0fs %s\n", $class, $diff, $now - $origin, $rel;
+        $deadline += $interval;
+    }
+    print "stopped early, saved $saved frame(s)\n" if $$stop;
+    finish_encoders();
+    return $saved;
+}
+
+sub sentry_done {
+    my ($sched, $origin, $saved) = @_;
+    return 1 if defined $sched->{count} && $saved >= $sched->{count};
+    return 1 if defined $sched->{until} && time() >= $sched->{until};
+    return 1 if defined $sched->{duration} && time() - $origin >= $sched->{duration};
+    return 0;
+}
+
+sub skip_late_slots {
+    my ($deadline, $interval, $sched, $origin, $saved, $stop) = @_;
+    my $missed = 0;
+    while (!$$stop && !sentry_done($sched, $origin, $saved) && time() >= $deadline + $interval) {
+        $missed++;
+        $deadline += $interval;
+    }
+    warn "missed $missed slot(s)\n" if $missed;
+    return $deadline;
+}
+
+sub read_saved_sample {
+    my ($cam, $deadline, $warmup, $settle, $stop, $first) = @_;
+    my $frame = take_frame_at($cam, $deadline, $warmup, $settle, $stop, $first);
+    return undef unless defined $frame;
+    return [$frame, time()];
+}
+
+sub write_saved_frame {
+    my %a = @_;
+    my $ext = $opt{png} ? "png" : "jpg";
+    my $base = sprintf("%06d.%s", $a{index}, $ext);
+    my $rel = $base;
+    if (($a{class} || "") eq "still") {
+        my $sub = "$a{dir}/uninteresting";
+        make_path($sub) or die "cannot create $sub: $!\n" unless -d $sub;
+        $rel = "uninteresting/$base";
+    }
+    start_image("$a{dir}/$rel", $a{width}, $a{height}, $a{rgb});
+    my $diff = defined $a{diff} ? sprintf("%.3f", $a{diff}) : "";
+    printf {$a{manifest}} "%d\t%s\t%.3f\t%.3f\t%.3f\t%s\t%s\t%.3f\t%s\n",
+        $a{index}, $rel, $a{planned}, $a{actual}, $a{gap}, $diff, $a{class}, $a{now}, iso($a{now});
+    return $rel;
+}
+
+sub luma_grid {
+    my ($rgb, $width, $height) = @_;
+    my $sx = int($width / GRID_X) || 1;
+    my $sy = int($height / GRID_Y) || 1;
+    my @grid;
+    my $n = 0;
+    for my $gy (0 .. GRID_Y - 1) {
+        my $y = $gy * $sy + int($sy / 2);
+        $y = $height - 1 if $y >= $height;
+        my $row = $y * $width;
+        for my $gx (0 .. GRID_X - 1) {
+            my $x = $gx * $sx + int($sx / 2);
+            $x = $width - 1 if $x >= $width;
+            my $i = ($row + $x) * 3;
+            my $r = ord(substr($rgb, $i, 1));
+            my $gch = ord(substr($rgb, $i + 1, 1));
+            my $b = ord(substr($rgb, $i + 2, 1));
+            $grid[$n++] = (77 * $r + 150 * $gch + 29 * $b) >> 8;
+        }
+    }
+    return \@grid;
+}
+
+sub grid_diff {
+    my ($a, $b) = @_;
+    my $sum = 0;
+    my $n = @$a;
+    for my $i (0 .. $n - 1) {
+        my $d = $a->[$i] - $b->[$i];
+        $sum += $d < 0 ? -$d : $d;
+    }
+    return $sum / $n;
+}
+
+sub motion_threshold {
+    my @diffs = sort { $a <=> $b } @_;
+    my $median = median(@diffs);
+    my @dev = sort { $a <=> $b } map { abs($_ - $median) } @diffs;
+    my $sigma = 1.4826 * median(@dev);
+    my $threshold = $median + 4 * $sigma;
+    $threshold = MOTION_FLOOR if $threshold < MOTION_FLOOR;
+    return ($median, $sigma, $threshold);
+}
+
+sub median {
+    my @v = @_;
+    my $n = @v;
+    return 0 unless $n;
+    return $v[int($n / 2)] if $n % 2;
+    return ($v[$n / 2 - 1] + $v[$n / 2]) / 2;
+}
+
+sub take_frame_at {
+    my ($cam, $target, $warmup, $settle_ref, $stop, $first) = @_;
+    my $bytes = $cam->{width} * $cam->{height} * 3;
+    unless ($first) {
+        my $wait = $target - time();
+        my $settle = $$settle_ref || 0;
+        if ($wait > RELEASE_AFTER && $wait > $settle + 0.25) {
+            printf "release camera, next frame in %.1fs\n", $wait;
+            close_cam($cam);
+            sleep_until($target - $settle, $stop);
+            return undef if $$stop;
+            open_cam($cam);
+            my $used = discard_until($cam, $warmup, $stop);
+            $$settle_ref = $used if defined $used && $used > 0;
+            return undef if $$stop;
+        }
+    }
+
+    my $frame;
+    my $retries = 0;
+    while (!$$stop) {
+        $frame = read_frame($cam->{pipe}, $bytes, $stop);
+        if (!defined $frame) {
+            return undef if $$stop || $retries >= 3;
+            $retries++;
+            warn "camera read failed, retry $retries\n";
+            close_cam($cam);
+            sleep(0.5);
+            open_cam($cam);
+            my $used = discard_until($cam, $warmup, $stop);
+            $$settle_ref = $used if defined $used && $used > 0;
+            return undef if $$stop;
+            next;
+        }
+        last if $first || time() >= $target;
+    }
+    return $frame;
+}
+
+sub sleep_until {
+    my ($when, $stop) = @_;
+    while (!$$stop) {
+        my $left = $when - time();
+        last if $left <= 0;
+        sleep($left > 0.25 ? 0.25 : $left);
+    }
+}
+
+sub discard_until {
+    my ($cam, $warmup, $stop) = @_;
+    return 0 if $warmup <= 0;
+    my $bytes = $cam->{width} * $cam->{height} * 3;
+    my $start = time();
+    my $n = 0;
+    # A short warmup can expire before the sensor delivers its first frame.
+    # Keep at least a few frames when warmup is requested.
+    my $min_frames = 8;
+    while (time() - $start < $warmup || $n < $min_frames) {
+        return if $$stop;
+        my $frame = read_frame($cam->{pipe}, $bytes, $stop);
+        if (!defined $frame) {
+            return if $$stop;
+            die "camera closed during warmup\n";
+        }
+        $n++;
+    }
+    my $elapsed = time() - $start;
+    printf "warmup %.2fs, discarded %d frame(s)\n", $elapsed, $n;
+    return $elapsed;
+}
+
+sub read_frame {
+    my ($fh, $bytes, $stop) = @_;
+    my $buf = "";
+    while (length($buf) < $bytes) {
+        return undef if $stop && $$stop && length($buf) == 0;
+        my $got = sysread($fh, my $chunk, $bytes - length($buf));
+        if (!defined $got) {
+            return undef if $stop && $$stop;
+            next if $!{EINTR};
+            return undef;
+        }
+        return undef if $got == 0;
+        $buf .= $chunk;
+    }
+    return $buf;
+}
+
+my %encoders;
+my $cam_seq = 0;
+
+sub open_cam {
+    my ($cam) = @_;
+    $cam_seq++;
+    my $errpath = "/tmp/wcnab-capture-$$-$cam_seq.log";
+    my $pid = open(my $pipe, "-|");
+    defined $pid or die "fork: $!\n";
+    if ($pid == 0) {
+        open(STDERR, ">", $errpath) or POSIX::_exit(1);
+        exec ffmpeg_cmd($cam->{device}, $cam->{width}, $cam->{height}, $cam->{fps})
+            or POSIX::_exit(1);
+    }
+    binmode $pipe;
+    $cam->{pipe}   = $pipe;
+    $cam->{pid}    = $pid;
+    $cam->{errlog} = $errpath;
+}
+
+# Encoding a 1280x720 PNG can take longer than 0.1s. Several encoders run at
+# once so a 0.1s series does not stall the camera reader.
+sub start_image {
+    my ($path, $width, $height, $rgb) = @_;
+    reap_encoders(0);
+    reap_encoders(1) while keys %encoders >= MAX_ENCODERS;
+    my $pid = fork();
+    die "fork: $!\n" unless defined $pid;
+    if ($pid == 0) {
+        $SIG{INT} = $SIG{TERM} = "IGNORE";
+        encode_image($path, $width, $height, $rgb) or POSIX::_exit(1);
+        POSIX::_exit(0);
+    }
+    $encoders{$pid} = $path;
+}
+
+sub encode_image {
+    my ($path, $width, $height, $rgb) = @_;
+    return encode_png($path, $width, $height, $rgb) if $path =~ /\.png\z/i;
+    return encode_jpeg($path, $width, $height, $rgb);
+}
+
+sub encode_jpeg {
+    my ($path, $width, $height, $rgb) = @_;
+    my $pid = open(my $ff, "|-");
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        open(STDERR, ">", "/dev/null");
+        exec("cjpeg", "-quality", JPEG_QUALITY, "-optimize", "-outfile", $path)
+            or POSIX::_exit(1);
+    }
+    binmode $ff;
+    my $header = sprintf("P6\n%d %d\n255\n", $width, $height);
+    my $off = 0;
+    while ($off < length($header)) {
+        my $n = syswrite($ff, $header, length($header) - $off, $off);
+        return 0 if !defined $n || $n == 0;
+        $off += $n;
+    }
+    $off = 0;
+    while ($off < length($rgb)) {
+        my $n = syswrite($ff, $rgb, length($rgb) - $off, $off);
+        return 0 if !defined $n || $n == 0;
+        $off += $n;
+    }
+    return close($ff) ? 1 : 0;
+}
+
+sub encode_png {
+    my ($path, $width, $height, $rgb) = @_;
+    my $pid = open(my $ff, "|-");
+    return 0 unless defined $pid;
+    if ($pid == 0) {
+        open(STDERR, ">", "/dev/null");
+        exec(
+            "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
+            "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "${width}x${height}",
+            "-i", "-", $path,
+        ) or POSIX::_exit(1);
+    }
+    binmode $ff;
+    my $off = 0;
+    while ($off < length($rgb)) {
+        my $n = syswrite($ff, $rgb, length($rgb) - $off, $off);
+        return 0 if !defined $n || $n == 0;
+        $off += $n;
+    }
+    return close($ff) ? 1 : 0;
+}
+
+sub reap_encoders {
+    my ($block) = @_;
+    my @pids = keys %encoders;
+    return unless @pids;
+    if ($block) {
+        my $pid = $pids[0];
+        note_encoder($pid) if waitpid($pid, 0) == $pid;
+    }
+    for my $pid (keys %encoders) {
+        note_encoder($pid) if waitpid($pid, WNOHANG) == $pid;
+    }
+}
+
+sub note_encoder {
+    my ($pid) = @_;
+    return unless exists $encoders{$pid};
+    my $path = delete $encoders{$pid};
+    die "image encode failed: $path\n" if $?;
+}
+
+sub finish_encoders {
+    reap_encoders(1) while keys %encoders;
+}
+
+sub iso {
+    my ($epoch) = @_;
+    my $sec = int($epoch);
+    my $ms = int(($epoch - $sec) * 1000 + 0.5);
+    if ($ms == 1000) {
+        $sec++;
+        $ms = 0;
+    }
+    return localtime($sec)->strftime("%Y-%m-%dT%H:%M:%S") . sprintf(".%03d", $ms);
+}
+
+sub close_cam {
+    my ($cam) = @_;
+    return unless $cam->{pipe};
+    close $cam->{pipe};
+    my $pid = $cam->{pid};
+    kill "TERM", $pid if $pid && kill 0, $pid;
+    waitpid($pid, 0) if $pid;
+    unlink $cam->{errlog} if $cam->{errlog};
+    $cam->{pipe}   = undef;
+    $cam->{pid}    = undef;
+    $cam->{errlog} = undef;
+}
+
+sub run_cmd {
+    my @cmd = @_;
+    my $rc = system(@cmd);
+    die "command failed: @cmd\n" if $rc != 0;
+}
+
+sub slurp {
+    my @cmd = @_;
+    open(my $fh, "-|", @cmd) or die "failed to run @cmd: $!\n";
+    local $/;
+    my $text = <$fh>;
+    close $fh;
+    die "command failed: @cmd\n" if $? != 0;
+    return $text // "";
+}

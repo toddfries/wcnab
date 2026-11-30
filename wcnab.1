@@ -1,0 +1,244 @@
+.\" Update this page in the same change as the wcnab program.
+.Dd November 30, 2026
+.Dt WCNAB 1
+.Os
+.Sh NAME
+.Nm wcnab
+.Nd capture webcam frames and watch for motion
+.Sh SYNOPSIS
+.Nm wcnab
+.Op Fl Fl device Ar path
+.Op Fl Fl output Ar file
+.Op Fl Fl warmup Ar seconds
+.Op Fl Fl no-awb
+.Op Fl Fl png
+.Nm wcnab
+.Fl Fl every Ar spec | Fl Fl rate Ar hz
+.Po Fl Fl duration Ar spec | Fl Fl count Ar n Pc
+.Op Fl Fl dir Ar directory
+.Op Fl Fl png
+.Nm wcnab
+.Fl Fl initial Ar spec
+.Fl Fl final Ar spec
+.Fl Fl spacing Cm linear Ns | Ns Cm log Ns | Ns Cm backoff
+.Po Fl Fl duration Ar spec | Fl Fl count Ar n Pc
+.Op Fl Fl dir Ar directory
+.Op Fl Fl png
+.Nm wcnab
+.Fl Fl sentry
+.Op Fl Fl every Ar spec
+.Op Fl Fl train Ar n
+.Fl Fl until Ar when
+.Op Fl Fl dir Ar directory
+.Op Fl Fl png
+.Nm wcnab
+.Fl Fl plan
+.Op Ar series options
+.Nm wcnab
+.Fl Fl list
+.Sh DESCRIPTION
+.Nm
+captures frames from a V4L2 webcam.
+With no series options it writes one frame,
+.Pa frame.jpg ,
+at the camera's highest resolution.
+A series writes numbered frames and
+.Pa manifest.tsv
+under
+.Pa frames
+unless
+.Fl Fl dir
+names another directory.
+.Pp
+Frames are 95% quality JPEG files.
+.Fl Fl png
+selects lossless PNG instead.
+Intervals, including both ends of a scaled series, run from 0.1 seconds through 3600 seconds.
+A time
+.Ar spec
+is a number of seconds, or a number with an
+.Cm s ,
+.Cm m ,
+or
+.Cm h
+suffix.
+.Pp
+Before capture, every writable camera control is set to the driver's default.
+On this machine that is the built-in Broadcom FaceTime HD camera: saturation defaults to the middle of its range, and there is no focus, exposure, or gain control.
+The sensor firmware may still change exposure on its own.
+.Pp
+The options are as follows:
+.Bl -tag -width Ds
+.It Fl Fl device Ar path
+Camera device.
+The default is
+.Pa /dev/video0 .
+.It Fl Fl output Ar file , Fl o Ar file
+Path of a single frame.
+The default is
+.Pa frame.jpg ,
+or
+.Pa frame.png
+when
+.Fl Fl png
+is set.
+.It Fl Fl dir Ar directory
+Directory for a series or a sentry run.
+The default is
+.Pa frames .
+The directory must be missing or empty.
+.It Fl Fl every Ar spec
+Fixed seconds between frames.
+.It Fl Fl rate Ar hz
+Fixed frames per second.
+A rate of 10 is a 0.1 second interval.
+.It Fl Fl initial Ar spec
+Gap after the first frame of a scaled series.
+.It Fl Fl final Ar spec
+Gap the schedule reaches at the end of the run.
+.It Fl Fl spacing Cm linear Ns | Ns Cm log Ns | Ns Cm backoff
+How a scaled series moves from
+.Fl Fl initial
+to
+.Fl Fl final .
+The gap that begins at progress
+.Ar p
+through
+.Fl Fl duration
+is
+.Bl -tag -width backoff
+.It Cm linear
+.Ar start Ns + Ns Po Ar end Ns \- Ns Ar start Pc Ns * Ns Ar p
+.It Cm log
+.Ar start Ns + Ns Po Ar end Ns \- Ns Ar start Pc Ns * Ns ln Ns Pq 1 + Ar p Ns *( Ns e Ns \-1)
+.It Cm backoff
+.Ar start ,
+then double each gap, and do not exceed
+.Ar end .
+.El
+.Cm log
+grows the gap faster at the beginning than
+.Cm linear .
+With
+.Fl Fl count
+and no
+.Fl Fl duration ,
+the first gap is
+.Fl Fl initial
+and the last gap is
+.Fl Fl final .
+.Fl Fl final
+must be at least
+.Fl Fl initial
+for
+.Cm backoff .
+.It Fl Fl duration Ar spec
+Keep frames whose planned time is still inside this period.
+The frame at the end itself is not taken.
+.It Fl Fl count Ar n
+Save at most this many frames.
+.It Fl Fl png
+Write lossless PNG instead of 95% JPEG.
+.It Fl Fl sentry
+Watch for motion.
+.Nm
+records
+.Fl Fl train
+frames, measures how much a still scene already flickers, and then keeps capturing.
+A later frame whose mean absolute luma change stays under that threshold is written in
+.Pa uninteresting
+under
+.Fl Fl dir .
+Frames that clear the threshold stay in
+.Fl Fl dir .
+Training frames stay in
+.Fl Fl dir
+and are marked
+.Cm training
+in the manifest.
+The default gap is 3 seconds.
+Automatic white balance is turned off so its drift is not treated as motion.
+.It Fl Fl train Ar n
+Training frames for
+.Fl Fl sentry .
+The default is 50.
+The minimum is 2.
+.It Fl Fl until Ar when
+Stop a sentry run at the next local time
+.Ar when .
+Accepted forms are
+.Cm 10am ,
+.Cm 10:00 ,
+.Cm 10:00am ,
+and
+.Cm 22:15 .
+A time that has already passed today means the same time tomorrow.
+.It Fl Fl warmup Ar seconds
+Discard frames for this long so the sensor can settle.
+The default is 1.
+The same warmup is used again after the camera is released.
+The first open is also kept running until at least eight frames have arrived, because this sensor is often late with its first frame.
+.It Fl Fl no-awb
+Turn automatic white balance off.
+.Fl Fl sentry
+does this on its own.
+.It Fl Fl width Ar px , Fl Fl height Ar px
+Request a capture size.
+Both are required together.
+The default is the largest YUYV size the camera reports.
+.It Fl Fl plan
+Print the schedule and exit without opening the camera.
+.It Fl Fl list
+Print the device, size, frame rate, and controls, then exit.
+.It Fl Fl help
+Print a short usage summary and exit.
+.El
+.Pp
+A gap longer than 2 seconds releases the camera, waits, and warms it up again.
+Shorter gaps keep the stream open.
+The manifest records the planned time and the actual time of each saved frame.
+.Sh FILES
+.Bl -tag -width Ds
+.It Pa manifest.tsv
+One row per saved frame: index, relative path, planned time, actual time, gap, luma difference, class, epoch, and local timestamp.
+Comment lines record the device, the schedule, and, after sentry training, the motion threshold.
+Class is
+.Cm frame ,
+.Cm training ,
+.Cm motion ,
+or
+.Cm still .
+.It Pa uninteresting/
+Sentry frames whose luma change stayed under the training threshold.
+.El
+.Sh EXIT STATUS
+.Ex -std
+.Sh EXAMPLES
+One JPEG frame:
+.Pp
+.Dl $ wcnab
+.Pp
+A lossless PNG instead:
+.Pp
+.Dl $ wcnab -o one.png --png
+.Pp
+Ten frames a second for two seconds:
+.Pp
+.Dl $ wcnab --every 0.1 --duration 2s --dir burst
+.Pp
+Show a logarithmic glow schedule without opening the camera:
+.Pp
+.Dl $ wcnab --plan --initial 5 --final 60 --spacing log --duration 2h
+.Pp
+Watch until 10:00, after 50 training frames taken 3 seconds apart.
+Still frames land in
+.Pa watch/uninteresting :
+.Pp
+.Dl $ wcnab --sentry --until 10am --dir watch
+.Sh CAVEATS
+The FaceTime HD driver cannot lock exposure or focus.
+A long run can still fill the disk: still frames are kept, only moved aside.
+JPEG output is smaller than PNG, not a substitute for deleting frames.
+.Sh SEE ALSO
+.Xr ffmpeg 1 ,
+.Xr v4l2-ctl 1
