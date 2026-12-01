@@ -164,6 +164,8 @@ and are marked
 in the manifest.
 The default gap is 3 seconds.
 Automatic white balance is turned off so its drift is not treated as motion.
+The procedure is described in
+.Sx SENTRY .
 .It Fl Fl train Ar n
 Training frames for
 .Fl Fl sentry .
@@ -205,6 +207,92 @@ Print a short usage summary and exit.
 A gap longer than 2 seconds releases the camera, waits, and warms it up again.
 Shorter gaps keep the stream open.
 The manifest records the planned time and the actual time of each saved frame.
+.Sh SENTRY
+.Fl Fl sentry
+is one run with two phases.
+The first
+.Fl Fl train
+frames measure a still scene.
+The rest of that same process uses the threshold from those frames until
+.Fl Fl until ,
+.Fl Fl duration ,
+or
+.Fl Fl count
+ends the run.
+Each new command trains again from its own first frames.
+The manifest of a finished run records the threshold; a later run does not read it.
+.Pp
+Aim the camera, leave the picture, then start the command.
+The frames that set the threshold have to be the scene you want to call quiet.
+A person holding a pose is a poor training scene: breathing, blinking, and small shifts become the noise floor, and later motion has to exceed that.
+Train in the light you will watch under.
+A lamp, a bright window, or the sensor changing exposure during those frames raises the threshold for the rest of the run.
+.Pp
+Training starts after the opening warmup, which defaults to one second and also waits for eight frames.
+.Fl Fl every
+defaults to 3 seconds.
+That gap is long enough to release the camera and warm it up again before the next frame.
+With the default of 50 training frames there are 49 gaps, about two and a half minutes, plus the opening warmup.
+Stay out of the picture until
+.Nm
+prints the threshold line.
+That line is the end of training and the start of the watch, in the same process.
+.Pp
+A lead-in sleep is only time to leave the frame.
+This watches until 10:00, after that training:
+.Bd -literal -offset indent
+$ sleep 10; wcnab --sentry --until 10am --dir watch
+.Ed
+.Pp
+For about two and a half minutes the output is
+.Ql training N/50 .
+Then
+.Nm
+prints the median difference, the spread, and the threshold, and how many training steps already sat at or above that threshold.
+A quiet scene has a median of a few luma counts, and few or none of those steps over the threshold.
+From then on, frames at or above the threshold stay in
+.Pa watch
+and are marked
+.Cm motion .
+Frames under it are marked
+.Cm still
+and written in
+.Pa watch/uninteresting .
+Training frames stay in
+.Pa watch
+and are marked
+.Cm training .
+.Pp
+If the median is above 12,
+.Nm
+warns that training was not still and that later motion may stay hidden.
+Stop that run, remove the directory, and start again with nothing moving in the frame.
+.Pp
+The difference between two frames is the mean absolute change of luma on a 64 by 36 grid, one sample at the center of each cell.
+The first training frame has no difference.
+The threshold is the median of the other training differences, plus four robust standard deviations, and is never below 3.
+A robust standard deviation here is 1.4826 times the median absolute deviation from the median.
+.Pp
+.Fl Fl duration
+and
+.Fl Fl until
+include the training time.
+A duration shorter than the training window stops during training and does not watch.
+.Fl Fl count
+counts training frames, and it must be greater than
+.Fl Fl train .
+.Fl Fl train Ar 50
+with
+.Fl Fl count Ar 51
+keeps the training set and one watch frame.
+.Pp
+Preview the training count and a frame estimate without opening the camera:
+.Bd -literal -offset indent
+$ wcnab --plan --sentry --until 10am
+.Ed
+.Pp
+The estimate is one frame per interval.
+It does not add warmup, and a late frame can skip a slot.
 .Sh FILES
 .Bl -tag -width Ds
 .It Pa manifest.tsv
@@ -246,11 +334,11 @@ Show a logarithmic glow schedule without opening the camera:
 .Pp
 .Dl $ wcnab --plan --initial 5 --final 60 --spacing log --duration 2h
 .Pp
-Watch until 10:00, after 50 training frames taken 3 seconds apart.
-Still frames land in
-.Pa watch/uninteresting :
+Leave the frame, then train and watch until 10:00.
+See
+.Sx SENTRY .
 .Pp
-.Dl $ wcnab --sentry --until 10am --dir watch
+.Dl $ sleep 10; wcnab --sentry --until 10am --dir watch
 .Sh CAVEATS
 The FaceTime HD driver cannot lock exposure or focus.
 A long run can still fill the disk: still frames are kept, only moved aside.
