@@ -10,7 +10,10 @@ use POSIX qw(WNOHANG);
 
 # Manual: wcnab.1 in this directory. Update that page in the same change as this program.
 #
-# Capture one frame, or a timed series, from a V4L2 camera.
+# Capture one frame, or a timed series, from a webcam.
+# Linux reads V4L2 through ffmpeg and v4l2-ctl.
+# OpenBSD reads video(4) through wcnab-obsd, built beside this program.
+# The default frame is the largest size that path can capture.
 #
 # Series intervals are limited to 0.1s through 3600s. A scaled series starts
 # at --initial and ends at --final. The gap that begins at progress p
@@ -106,6 +109,10 @@ elsif (!$opt{plan} && !$opt{list}) {
 
 if ($opt{list}) {
     die "camera device not found: $opt{device}\n" unless -e $opt{device};
+    if ($^O eq "openbsd") {
+        obsd_print_list(\%opt);
+        exit 0;
+    }
     my ($width, $height) = resolve_size(\%opt);
     print "device $opt{device}\n";
     print "size ${width}x${height}\n";
@@ -124,10 +131,17 @@ if ($opt{plan}) {
 
 my ($width, $height) = resolve_size(\%opt);
 my @controls = apply_controls($opt{device}, $opt{no_awb});
-run_cmd(
-    "v4l2-ctl", "-d", $opt{device},
-    "--set-fmt-video=width=${width},height=${height},pixelformat=YUYV",
-);
+if ($^O eq "openbsd") {
+    my $info = obsd_query($opt{device});
+    die "kern.video.record is 0; video(4) blanks frames. Enable with: sysctl kern.video.record=1\n"
+        if !$info->{record};
+}
+else {
+    run_cmd(
+        "v4l2-ctl", "-d", $opt{device},
+        "--set-fmt-video=width=${width},height=${height},pixelformat=YUYV",
+    );
+}
 
 my $stop = 0;
 local $SIG{INT} = local $SIG{TERM} = sub { $stop = 1 };
@@ -139,6 +153,7 @@ my $cam = {
     width  => $width,
     height => $height,
     fps    => $fps,
+    fourcc => $opt{fourcc} || "",
 };
 open_cam($cam);
 
@@ -431,6 +446,12 @@ sub parse_until {
 
 sub resolve_size {
     my ($opt) = @_;
+    if ($^O eq "openbsd") {
+        my $info = obsd_query($opt->{device});
+        my ($w, $h, $fmt) = obsd_choose($info, $opt);
+        $opt->{fourcc} = $fmt;
+        return ($w, $h);
+    }
     if (defined $opt->{width} || defined $opt->{height}) {
         die "--width and --height must be given together\n"
             unless defined $opt->{width} && defined $opt->{height};
@@ -448,8 +469,198 @@ sub resolve_size {
     return ($best_w, $best_h);
 }
 
+my $obsd_info;
+
+sub script_dir {
+    require Cwd;
+    my $abs = Cwd::abs_path($0) or die "cannot locate program path: $!\n";
+    $abs =~ s{/[^/]+\z}{};
+    return $abs;
+}
+
+sub obsd_bin {
+    die "the OpenBSD capture helper is only used on OpenBSD\n" if $^O ne "openbsd";
+    my $dir = script_dir();
+    my $src = "$dir/wcnab-obsd.c";
+    my $bin = "$dir/wcnab-obsd";
+    die "missing $src\n" unless -f $src;
+    my $src_m = (stat $src)[9] || 0;
+    my $bin_m = -x $bin ? ((stat $bin)[9] || 0) : 0;
+    if ($src_m > $bin_m) {
+        warn "building $bin\n";
+        my $rc = system(
+            "cc", "-O2",
+            "-I/usr/local/include", "-L/usr/local/lib",
+            "-o", $bin, $src, "-ljpeg",
+        );
+        die "cannot build $bin (need cc and libjpeg)\n" if $rc != 0;
+    }
+    return $bin;
+}
+
+sub obsd_query {
+    my ($device) = @_;
+    return $obsd_info if $obsd_info && $obsd_info->{device} eq $device;
+    my $text = slurp(obsd_bin(), "query", $device);
+    my %info = (
+        device => $device,
+        record => 1,
+        sizes  => [],
+        ivals  => [],
+        ctrls  => [],
+    );
+    for my $line (split /\n/, $text) {
+        my @f = split /\t/, $line, -1;
+        next unless @f;
+        if ($f[0] eq "record") {
+            $info{record} = ($f[1] // 0) + 0;
+        }
+        elsif ($f[0] eq "driver") {
+            $info{driver} = $f[1];
+        }
+        elsif ($f[0] eq "card") {
+            $info{card} = $f[1];
+        }
+        elsif ($f[0] eq "size" && @f >= 4) {
+            push @{$info{sizes}}, { fmt => $f[1], w => $f[2] + 0, h => $f[3] + 0 };
+        }
+        elsif ($f[0] eq "ival" && @f >= 6) {
+            push @{$info{ivals}}, {
+                fmt => $f[1], w => $f[2] + 0, h => $f[3] + 0,
+                num => $f[4] + 0, den => $f[5] + 0,
+            };
+        }
+        elsif ($f[0] eq "ctrl" && @f >= 10) {
+            push @{$info{ctrls}}, {
+                id => $f[1], name => $f[2], type => $f[3],
+                min => $f[4], max => $f[5], step => $f[6],
+                def => $f[7], value => $f[8], flags => $f[9],
+            };
+        }
+    }
+    $obsd_info = \%info;
+    return $obsd_info;
+}
+
+sub obsd_convertible {
+    my ($fmt) = @_;
+    return $fmt eq "YUYV" || $fmt eq "UYVY" || $fmt eq "MJPG";
+}
+
+# Default is the largest captured mode. YUYV wins a tie with MJPEG so a
+# camera that offers both at the same size stays uncompressed.
+sub obsd_choose {
+    my ($info, $opt) = @_;
+    my %rank = (YUYV => 3, UYVY => 2, MJPG => 1);
+    my ($best_w, $best_h, $best_fmt, $best_area) = (0, 0, "", 0);
+    my ($max_w, $max_h, $max_fmt, $max_area) = (0, 0, "", 0);
+
+    if (defined $opt->{width} || defined $opt->{height}) {
+        die "--width and --height must be given together\n"
+            unless defined $opt->{width} && defined $opt->{height};
+        die "width and height must be > 0\n"
+            if $opt->{width} < 1 || $opt->{height} < 1;
+        my ($fmt, $rank) = (undef, -1);
+        for my $s (@{$info->{sizes}}) {
+            next unless $s->{w} == $opt->{width} && $s->{h} == $opt->{height};
+            next unless obsd_convertible($s->{fmt});
+            my $r = $rank{$s->{fmt}} || 0;
+            next if $r <= $rank;
+            ($fmt, $rank) = ($s->{fmt}, $r);
+        }
+        die "camera has no YUYV, UYVY, or MJPEG mode at $opt->{width}x$opt->{height}\n"
+            unless defined $fmt;
+        return ($opt->{width}, $opt->{height}, $fmt);
+    }
+
+    for my $s (@{$info->{sizes}}) {
+        my $area = $s->{w} * $s->{h};
+        if ($area > $max_area) {
+            ($max_w, $max_h, $max_fmt, $max_area) =
+                ($s->{w}, $s->{h}, $s->{fmt}, $area);
+        }
+        next unless obsd_convertible($s->{fmt});
+        my $better = $area > $best_area;
+        $better ||= $area == $best_area
+            && ($rank{$s->{fmt}} || 0) > ($rank{$best_fmt} || 0);
+        next unless $better;
+        ($best_w, $best_h, $best_fmt, $best_area) =
+            ($s->{w}, $s->{h}, $s->{fmt}, $area);
+    }
+    die "camera did not report a frame size\n" if $best_area == 0;
+    die "largest frame is $max_fmt ${max_w}x${max_h}; wcnab captures YUYV, UYVY, and MJPEG\n"
+        if $max_area > $best_area;
+    return ($best_w, $best_h, $best_fmt);
+}
+
+sub obsd_fps_of {
+    my ($info, $fmt, $w, $h) = @_;
+    for my $iv (@{$info->{ivals}}) {
+        next unless $iv->{fmt} eq $fmt && $iv->{w} == $w && $iv->{h} == $h;
+        next if $iv->{num} <= 0 || $iv->{den} <= 0;
+        my $fps = $iv->{den} / $iv->{num};
+        my $near = int($fps + 0.5);
+        return $near if abs($fps - $near) < 0.05;
+        return $fps;
+    }
+    return 30;
+}
+
+sub obsd_fps {
+    my ($device) = @_;
+    my $info = obsd_query($device);
+    my ($w, $h, $fmt) = obsd_choose($info, \%opt);
+    return obsd_fps_of($info, $fmt, $w, $h);
+}
+
+sub obsd_print_list {
+    my ($opt) = @_;
+    my $info = obsd_query($opt->{device});
+    my ($w, $h, $fmt) = obsd_choose($info, $opt);
+    my $fps = obsd_fps_of($info, $fmt, $w, $h);
+    print "device $opt->{device}\n";
+    print "size ${w}x${h}\n";
+    print "format $fmt\n";
+    print "fps $fps\n";
+    print "interval limits ", MIN_INTERVAL, "s .. ", MAX_INTERVAL, "s\n";
+    if (!$info->{record}) {
+        warn "kern.video.record is 0; video(4) blanks frames until sysctl kern.video.record=1\n";
+    }
+    for my $c (@{$info->{ctrls}}) {
+        print "$c->{name} $c->{id} ($c->{type}) min=$c->{min} max=$c->{max} "
+            . "step=$c->{step} default=$c->{def} value=$c->{value}\n";
+    }
+}
+
+sub apply_controls_openbsd {
+    my ($device, $no_awb) = @_;
+    my @cmd = (obsd_bin(), "reset", $device);
+    push @cmd, "no-awb" if $no_awb;
+    my $text = slurp(@cmd);
+    my @set;
+    for my $line (split /\n/, $text) {
+        next unless $line =~ /^\S+=-?\d+\z/;
+        push @set, $line;
+    }
+    return @set;
+}
+
+sub capture_cmd {
+    my ($cam) = @_;
+    if ($^O eq "openbsd") {
+        my $rate = int(($cam->{fps} || 30) + 0.5);
+        $rate = 1 if $rate < 1;
+        return (
+            obsd_bin(), "grab", $cam->{device},
+            $cam->{width}, $cam->{height}, $cam->{fourcc}, $rate,
+        );
+    }
+    return ffmpeg_cmd($cam->{device}, $cam->{width}, $cam->{height}, $cam->{fps});
+}
+
 sub camera_fps {
     my ($device) = @_;
+    return obsd_fps($device) if $^O eq "openbsd";
     my $parm = slurp("v4l2-ctl", "-d", $device, "--get-parm");
     return $1 / $2 if $parm =~ /Frames per second:\s*[\d.]+\s*\((\d+)\/(\d+)\)/;
     return $1 + 0 if $parm =~ /Frames per second:\s*([\d.]+)/;
@@ -458,6 +669,7 @@ sub camera_fps {
 
 sub apply_controls {
     my ($device, $no_awb) = @_;
+    return apply_controls_openbsd($device, $no_awb) if $^O eq "openbsd";
     my $listing = slurp("v4l2-ctl", "-d", $device, "--list-ctrls");
     my @set;
     my $saw_awb = 0;
@@ -523,7 +735,9 @@ sub open_series {
     print {$fh} "# train\t", defined $sched->{train} ? $sched->{train} : "", "\n";
     print {$fh} "# planned_count\t$planned\n";
     print {$fh} "# controls\t", join(",", @$controls), "\n";
-    print {$fh} "# exposure\tnot available on this driver; firmware may still change it\n";
+    print {$fh} "# pixel_format\t$cam->{fourcc}\n" if $cam->{fourcc};
+    print {$fh} "# exposure\tnot available on this driver; firmware may still change it\n"
+        if $^O ne "openbsd";
     print {$fh} "index\tfile\tt_planned_s\tt_actual_s\tgap_s\tdiff\tclass\tepoch\tiso\n";
     return $fh;
 }
@@ -853,7 +1067,7 @@ sub open_cam {
     defined $pid or die "fork: $!\n";
     if ($pid == 0) {
         open(STDERR, ">", $errpath) or POSIX::_exit(1);
-        exec ffmpeg_cmd($cam->{device}, $cam->{width}, $cam->{height}, $cam->{fps})
+        exec capture_cmd($cam)
             or POSIX::_exit(1);
     }
     binmode $pipe;

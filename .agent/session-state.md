@@ -1,0 +1,6 @@
+# Session state
+
+agent-core index timestamp: 2026-10-29
+Last ingest: 2026-12-01
+Repo: wcnab
+OpenBSD highest-resolution single-frame capture is in place. Linux V4L2 path was not changed.

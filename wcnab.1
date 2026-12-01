@@ -1,5 +1,5 @@
 .\" Update this page in the same change as the wcnab program.
-.Dd November 30, 2026
+.Dd December 1, 2026
 .Dt WCNAB 1
 .Os
 .Sh NAME
@@ -38,7 +38,13 @@
 .Fl Fl list
 .Sh DESCRIPTION
 .Nm
-captures frames from a V4L2 webcam.
+captures frames from a webcam.
+On Linux that is a V4L2 device read through
+.Xr ffmpeg 1 .
+On OpenBSD that is a
+.Xr video 4
+device read directly.
+The default frame is the largest size that path can capture.
 With no series options it writes one frame,
 .Pa frame.jpg ,
 at the camera's highest resolution.
@@ -64,7 +70,7 @@ or
 suffix.
 .Pp
 Before capture, every writable camera control is set to the driver's default.
-On this machine that is the built-in Broadcom FaceTime HD camera: saturation defaults to the middle of its range, and there is no focus, exposure, or gain control.
+On the Linux camera this was written for, the Broadcom FaceTime HD driver, saturation defaults to the middle of its range, and there is no focus, exposure, or gain control.
 The sensor firmware may still change exposure on its own.
 .Pp
 The options are as follows:
@@ -185,7 +191,9 @@ does this on its own.
 .It Fl Fl width Ar px , Fl Fl height Ar px
 Request a capture size.
 Both are required together.
-The default is the largest YUYV size the camera reports.
+The default is the largest size the capture path can use.
+On Linux that is the largest YUYV size.
+On OpenBSD that is the largest YUYV, UYVY, or MJPEG size, and YUYV wins when two modes have the same number of pixels.
 .It Fl Fl plan
 Print the schedule and exit without opening the camera.
 .It Fl Fl list
@@ -210,6 +218,14 @@ or
 .Cm still .
 .It Pa uninteresting/
 Sentry frames whose luma change stayed under the training threshold.
+.It Pa wcnab-obsd.c
+OpenBSD capture helper.
+The first OpenBSD run builds
+.Pa wcnab-obsd
+beside this program with
+.Xr cc 1
+and libjpeg.
+Linux does not build or run it.
 .El
 .Sh EXIT STATUS
 .Ex -std
@@ -239,6 +255,25 @@ Still frames land in
 The FaceTime HD driver cannot lock exposure or focus.
 A long run can still fill the disk: still frames are kept, only moved aside.
 JPEG output is smaller than PNG, not a substitute for deleting frames.
+.Pp
+On OpenBSD,
+.Xr video 4
+returns black frames while
+.Va kern.video.record
+is 0.
+Enable recording with
+.Dl sysctl kern.video.record=1
+.Nm
+does not exec
+.Xr video 1 .
+That program only captures YUY2, UYVY, and YV12, and a UVC camera's largest mode is often MJPEG.
+The helper uses the same
+.Xr video 4
+ioctls and reads one frame at a time with
+.Xr read 2 ,
+then decodes MJPEG with libjpeg.
 .Sh SEE ALSO
 .Xr ffmpeg 1 ,
-.Xr v4l2-ctl 1
+.Xr v4l2-ctl 1 ,
+.Xr video 1 ,
+.Xr video 4
