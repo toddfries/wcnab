@@ -1,5 +1,5 @@
 .\" Update this page in the same change as the wcnab program.
-.Dd December 1, 2026
+.Dd December 4, 2026
 .Dt WCNAB 1
 .Os
 .Sh NAME
@@ -306,6 +306,17 @@ or
 .Cm still .
 .It Pa uninteresting/
 Sentry frames whose luma change stayed under the training threshold.
+.It Pa glow.py
+Reads boxes printed by
+.Xr ss 1
+and writes one CSV row per frame.
+A box may be tilted.
+The fifth field on a line is clockwise degrees.
+.It Pa light.py
+.Fn light_value
+receives one tile's samples, a list of rows of whole numbers from 0 to 255.
+Add those numbers and return the total.
+That file is the one to edit.
 .It Pa wcnab-obsd.c
 OpenBSD capture helper.
 The first OpenBSD run builds
@@ -339,6 +350,38 @@ See
 .Sx SENTRY .
 .Pp
 .Dl $ sleep 10; wcnab --sentry --until 10am --dir watch
+.Pp
+Track glowing tiles with a plain timed series.
+Sentry mode moves quiet frames aside, which splits the series.
+In
+.Xr ss 1 ,
+press
+.Cm m ,
+draw a box around one tile, drag the rotate handle if it is tilted, press
+.Cm p ,
+and repeat.
+.Cm q
+prints one line per tile.
+.Bd -literal -offset indent
+$ wcnab --every 30s --duration 2h --dir glow
+$ ss glow/000001.jpg > boxes.txt
+$ python3 glow.py boxes.txt glow glow.csv
+.Ed
+.Pp
+.Pa glow.py
+calls
+.Fn light_value
+in
+.Pa light.py
+once per tile per frame.
+The sheet has one column per tile.
+Graph
+.Li t_s
+against each
+.Li tileN
+column.
+.Pa glow.py
+needs Python 3 and Pillow.
 .Sh CAVEATS
 The FaceTime HD driver cannot lock exposure or focus.
 A long run can still fill the disk: still frames are kept, only moved aside.
@@ -362,6 +405,7 @@ ioctls and reads one frame at a time with
 then decodes MJPEG with libjpeg.
 .Sh SEE ALSO
 .Xr ffmpeg 1 ,
+.Xr ss 1 ,
 .Xr v4l2-ctl 1 ,
 .Xr video 1 ,
 .Xr video 4

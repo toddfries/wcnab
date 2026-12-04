@@ -3,3 +3,5 @@ frame.jpg
 frame.png
 frames/
 wcnab-obsd
+__pycache__/
+*.pyc
