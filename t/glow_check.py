@@ -404,17 +404,29 @@ class GlowCheck(unittest.TestCase):
             )
             out = tmp / "marked.png"
             glow.mark_boxes(tmp / "frame.png", tmp / "boxes.txt", out)
-            marked = Image.open(out)
-            pix = marked.load()
-            for index in range(3):
-                color = glow.box_color(index)
-                for y in range(glow.SWATCH):
-                    for x in range(index * glow.SWATCH, (index + 1) * glow.SWATCH):
-                        self.assertEqual(pix[x, y], color, f"swatch {index} at {x},{y}")
-            # Upright top edge is y=16, clear of the 5-pixel key.
-            self.assertEqual(pix[38, 16], glow.box_color(0))
-            self.assertTrue(self.color_outside_key(marked, 1))
-            self.assertTrue(self.color_outside_key(marked, 2))
+            with Image.open(out) as marked:
+                header = glow.KEY_H + len(glow.RULE)
+                self.assertEqual(marked.size, (90, 70 + header))
+                pix = marked.load()
+                for index in range(3):
+                    color = glow.box_color(index)
+                    x0 = index * 90 // 3
+                    x1 = (index + 1) * 90 // 3
+                    for y in range(glow.KEY_H):
+                        for x in range(x0, x1):
+                            self.assertEqual(
+                                pix[x, y], color, f"band {index} at {x},{y}"
+                            )
+                for x in range(90):
+                    self.assertEqual(pix[x, glow.KEY_H], glow.RULE[0])
+                    self.assertEqual(pix[x, glow.KEY_H + 1], glow.RULE[1])
+                    self.assertEqual(pix[x, glow.KEY_H + 2], glow.RULE[2])
+                # The frame starts under the band. Its top-left pixel was black.
+                self.assertEqual(pix[0, header], (0, 0, 0))
+                # Upright top edge is y=16 on the frame.
+                self.assertEqual(pix[38, header + 16], glow.box_color(0))
+                self.assertTrue(self.color_on_frame(marked, 1))
+                self.assertTrue(self.color_on_frame(marked, 2))
 
             proc = subprocess.run(
                 [
@@ -431,34 +443,38 @@ class GlowCheck(unittest.TestCase):
             self.assertEqual(proc.returncode, 0, proc.stderr)
             self.assertTrue((tmp / "cli.png").is_file())
 
-    def test_mark_wraps_key_and_rejects_a_tiny_frame(self):
+    def test_mark_splits_width_and_keeps_a_short_frame(self):
         with tempfile.TemporaryDirectory(prefix="glow-", dir="/tmp") as tmp:
             tmp = Path(tmp)
-            Image.new("RGB", (12, 12), (1, 1, 1)).save(tmp / "frame.png")
+            Image.new("RGB", (10, 6), (1, 2, 3)).save(tmp / "frame.png")
             (tmp / "boxes.txt").write_text(
-                "8 8 11 11\n8 8 11 11\n8 8 11 11\n",
+                "6 2 9 5\n6 2 9 5\n6 2 9 5\n",
                 encoding="utf-8",
             )
             out = tmp / "marked.png"
             glow.mark_boxes(tmp / "frame.png", tmp / "boxes.txt", out)
-            pix = Image.open(out).load()
-            # Two 5-pixel squares fit on a row. The third starts the next row.
-            for index, origin in ((0, (0, 0)), (1, (5, 0)), (2, (0, 5))):
-                color = glow.box_color(index)
-                x0, y0 = origin
-                for y in range(y0, y0 + 5):
-                    for x in range(x0, x0 + 5):
-                        self.assertEqual(pix[x, y], color)
+            header = glow.KEY_H + len(glow.RULE)
+            with Image.open(out) as marked:
+                self.assertEqual(marked.size, (10, 6 + header))
+                pix = marked.load()
+                # 10 / 3 leaves the extra pixel on the last slice: 3, 3, 4.
+                spans = ((0, 3), (3, 6), (6, 10))
+                for index, (x0, x1) in enumerate(spans):
+                    color = glow.box_color(index)
+                    for y in range(glow.KEY_H):
+                        for x in range(x0, x1):
+                            self.assertEqual(pix[x, y], color)
+                self.assertEqual(pix[0, header], (1, 2, 3))
             Image.new("RGB", (20, 4), (0, 0, 0)).save(tmp / "short.png")
-            with self.assertRaises(glow.GlowError):
-                glow.mark_boxes(tmp / "short.png", tmp / "boxes.txt", tmp / "no.png")
-            self.assertFalse((tmp / "no.png").exists())
+            glow.mark_boxes(tmp / "short.png", tmp / "boxes.txt", tmp / "short-out.png")
+            with Image.open(tmp / "short-out.png") as short:
+                self.assertEqual(short.size, (20, 4 + header))
 
-    def color_outside_key(self, image, index):
+    def color_on_frame(self, image, index):
         color = glow.box_color(index)
         pix = image.load()
         width, height = image.size
-        for y in range(glow.SWATCH, height):
+        for y in range(glow.KEY_H + len(glow.RULE), height):
             for x in range(width):
                 if pix[x, y] == color:
                     return True

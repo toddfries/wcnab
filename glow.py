@@ -5,8 +5,8 @@ Each tile is a rectangle that may be tilted. glow.py builds a matrix of
 brightness samples and calls light_value in light.py. That function is
 where the total is calculated.
 
-glow.py --mark paints those boxes on one frame. A 5 by 5 square of each
-color sits in the upper left, in the same order as the box file.
+glow.py --mark paints those boxes on one frame. Above the frame, a
+band 5 pixels tall is split across the width, one slice per box.
 """
 
 import csv
@@ -49,7 +49,9 @@ BOX_COLORS = (
     (180, 180, 255),
     (255, 0, 128),
 )
-SWATCH = 5
+KEY_H = 5
+# Grey, white, grey, between the color band and the frame.
+RULE = ((128, 128, 128), (255, 255, 255), (128, 128, 128))
 OUTLINE = 2
 
 
@@ -268,27 +270,25 @@ def write_csv(path, header, rows):
         raise GlowError(f"cannot write {path}: {exc}") from exc
 
 
-def paint_key(image, count):
-    """5 by 5 squares from the upper left, one per box, in file order."""
+def attach_key(image, count):
+    """Add the color band above the frame. The frame itself is unchanged."""
     width, height = image.size
-    across = width // SWATCH
-    if across < 1 or height < SWATCH:
-        raise GlowError(
-            f"image is {width}x{height}, too small for a {SWATCH}x{SWATCH} color key"
-        )
-    rows = (count + across - 1) // across
-    if rows * SWATCH > height:
-        raise GlowError(
-            f"image is {width}x{height}, too small for {count} color keys"
-        )
-    pix = image.load()
+    header = KEY_H + len(RULE)
+    out = Image.new("RGB", (width, height + header))
+    pix = out.load()
     for index in range(count):
         color = box_color(index)
-        x0 = (index % across) * SWATCH
-        y0 = (index // across) * SWATCH
-        for y in range(y0, y0 + SWATCH):
-            for x in range(x0, x0 + SWATCH):
+        x0 = index * width // count
+        x1 = (index + 1) * width // count
+        for y in range(KEY_H):
+            for x in range(x0, x1):
                 pix[x, y] = color
+    for offset, color in enumerate(RULE):
+        y = KEY_H + offset
+        for x in range(width):
+            pix[x, y] = color
+    out.paste(image, (0, header))
+    return out
 
 
 def save_marked(image, out_path):
@@ -320,8 +320,7 @@ def mark_boxes(image_path, boxes_path, out_path):
         color = box_color(index)
         corners = [(round(x), round(y)) for x, y in box_corners(box)]
         draw.line(corners + [corners[0]], fill=color, width=OUTLINE)
-    paint_key(image, len(boxes))
-    save_marked(image, out_path)
+    save_marked(attach_key(image, len(boxes)), out_path)
 
 
 def run(boxes_path, frames_dir, out_path, light_fn):

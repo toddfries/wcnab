@@ -313,7 +313,9 @@ and writes one CSV row per frame.
 A box may be tilted.
 The fifth field on a line is clockwise degrees.
 .Fl Fl mark
-paints each box on one frame in its own color, and a 5 by 5 square of that color from the upper left, in file order.
+paints each box on one frame in its own color.
+Above the frame, a band 5 pixels tall is split across the width, one slice per box, in file order.
+Under that band is a grey line, a white line, and a grey line.
 .It Pa light.py
 .Fn light_value
 receives one tile's samples, a list of rows of whole numbers from 0 to 255, and returns their total.
@@ -385,8 +387,9 @@ needs Python 3 and Pillow.
 .Pp
 Paint the boxes onto one frame when the draw order is hard to remember.
 Each box has its own color.
-From the upper left, a 5 by 5 square of each color runs left to right in the same order as
+Above the frame, a band 5 pixels tall is split across the width, one slice per box, in the same order as
 .Pa boxes.txt .
+Under that band is a grey line, a white line, and a grey line.
 .Bd -literal -offset indent
 $ python3 glow.py --mark glow/000001.jpg boxes.txt boxes.png
 .Ed
