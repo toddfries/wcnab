@@ -4,15 +4,19 @@
 Each tile is a rectangle that may be tilted. glow.py builds a matrix of
 brightness samples and calls light_value in light.py. That function is
 where the total is calculated.
+
+glow.py --mark paints those boxes on one frame. A 5 by 5 square of each
+color sits in the upper left, in the same order as the box file.
 """
 
 import csv
+import colorsys
 import math
 import os
 import sys
 from pathlib import Path
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
 _HERE = Path(__file__).resolve().parent
 if str(_HERE) not in sys.path:
@@ -23,6 +27,50 @@ from light import light_value
 
 class GlowError(Exception):
     pass
+
+
+# First line in the box file is the first color. Kept stable so the key
+# does not shift when a tile is added.
+BOX_COLORS = (
+    (220, 30, 30),
+    (30, 90, 220),
+    (30, 180, 50),
+    (240, 140, 20),
+    (170, 40, 200),
+    (240, 230, 40),
+    (20, 200, 200),
+    (240, 80, 160),
+    (140, 80, 30),
+    (250, 250, 250),
+    (120, 255, 140),
+    (80, 40, 160),
+    (255, 160, 140),
+    (0, 120, 80),
+    (180, 180, 255),
+    (255, 0, 128),
+)
+SWATCH = 5
+OUTLINE = 2
+
+
+def box_color(index):
+    if index < len(BOX_COLORS):
+        return BOX_COLORS[index]
+    hue = (index * 0.618033988749895) % 1
+    red, green, blue = colorsys.hsv_to_rgb(hue, 0.95, 1)
+    return (round(red * 255), round(green * 255), round(blue * 255))
+
+
+def read_boxes(boxes_path):
+    boxes_path = Path(boxes_path)
+    try:
+        text = boxes_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise GlowError(f"cannot read {boxes_path}: {exc}") from exc
+    boxes = parse_boxes(text)
+    if not boxes:
+        raise GlowError(f"no boxes in {boxes_path}")
+    return boxes
 
 
 def parse_boxes(text):
@@ -76,6 +124,19 @@ def box_geometry(box):
     cols = max(1, round(abs(w)))
     rows = max(1, round(abs(h)))
     return cx, cy, w, h, ang, cols, rows
+
+
+def box_corners(box):
+    cx, cy, w, h, ang, _cols, _rows = box_geometry(box)
+    return [
+        rot_pt(lx, ly, cx, cy, ang)
+        for lx, ly in (
+            (-w / 2, -h / 2),
+            (w / 2, -h / 2),
+            (w / 2, h / 2),
+            (-w / 2, h / 2),
+        )
+    ]
 
 
 def sample_points(box):
@@ -207,16 +268,65 @@ def write_csv(path, header, rows):
         raise GlowError(f"cannot write {path}: {exc}") from exc
 
 
-def run(boxes_path, frames_dir, out_path, light_fn):
-    boxes_path = Path(boxes_path)
-    frames_dir = Path(frames_dir)
+def paint_key(image, count):
+    """5 by 5 squares from the upper left, one per box, in file order."""
+    width, height = image.size
+    across = width // SWATCH
+    if across < 1 or height < SWATCH:
+        raise GlowError(
+            f"image is {width}x{height}, too small for a {SWATCH}x{SWATCH} color key"
+        )
+    rows = (count + across - 1) // across
+    if rows * SWATCH > height:
+        raise GlowError(
+            f"image is {width}x{height}, too small for {count} color keys"
+        )
+    pix = image.load()
+    for index in range(count):
+        color = box_color(index)
+        x0 = (index % across) * SWATCH
+        y0 = (index // across) * SWATCH
+        for y in range(y0, y0 + SWATCH):
+            for x in range(x0, x0 + SWATCH):
+                pix[x, y] = color
+
+
+def save_marked(image, out_path):
+    path = Path(out_path)
+    if not path.parent.is_dir():
+        raise GlowError(f"cannot write {path}: directory does not exist")
+    suffix = path.suffix.lower()
     try:
-        text = boxes_path.read_text(encoding="utf-8")
+        if suffix in (".jpg", ".jpeg"):
+            image.save(path, format="JPEG", quality=95)
+        elif suffix == ".png":
+            image.save(path, format="PNG")
+        else:
+            raise GlowError(f"{path.name}: marked image must be .png or .jpg")
     except OSError as exc:
-        raise GlowError(f"cannot read {boxes_path}: {exc}") from exc
-    boxes = parse_boxes(text)
-    if not boxes:
-        raise GlowError(f"no boxes in {boxes_path}")
+        raise GlowError(f"cannot write {path}: {exc}") from exc
+
+
+def mark_boxes(image_path, boxes_path, out_path):
+    boxes = read_boxes(boxes_path)
+    image_path = Path(image_path)
+    try:
+        with Image.open(image_path) as src:
+            image = src.convert("RGB")
+    except OSError as exc:
+        raise GlowError(f"cannot open {image_path}: {exc}") from exc
+    draw = ImageDraw.Draw(image)
+    for index, box in enumerate(boxes):
+        color = box_color(index)
+        corners = [(round(x), round(y)) for x, y in box_corners(box)]
+        draw.line(corners + [corners[0]], fill=color, width=OUTLINE)
+    paint_key(image, len(boxes))
+    save_marked(image, out_path)
+
+
+def run(boxes_path, frames_dir, out_path, light_fn):
+    frames_dir = Path(frames_dir)
+    boxes = read_boxes(boxes_path)
     if not frames_dir.is_dir():
         raise GlowError(f"not a directory: {frames_dir}")
     frames = list_frames(frames_dir)
@@ -269,15 +379,27 @@ def run(boxes_path, frames_dir, out_path, light_fn):
     write_csv(out_path, header, rows)
 
 
+def usage():
+    print(
+        "usage: glow.py boxes.txt frames_dir out.csv\n"
+        "       glow.py --mark image.jpg boxes.txt out.png",
+        file=sys.stderr,
+    )
+
+
 def main(argv):
-    if len(argv) != 4:
-        print(
-            "usage: glow.py boxes.txt frames_dir out.csv",
-            file=sys.stderr,
-        )
-        return 2
+    args = argv[1:]
     try:
-        run(argv[1], argv[2], argv[3], light_value)
+        if args and args[0] == "--mark":
+            if len(args) != 4:
+                usage()
+                return 2
+            mark_boxes(args[1], args[2], args[3])
+        elif len(args) == 3:
+            run(args[0], args[1], args[2], light_value)
+        else:
+            usage()
+            return 2
     except NotImplementedError as exc:
         print(exc, file=sys.stderr)
         return 1

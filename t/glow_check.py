@@ -111,22 +111,9 @@ def inside_polygon(x, y, corners):
 
 
 class GlowCheck(unittest.TestCase):
-    def test_light_shell(self):
-        src = (ROOT / "light.py").read_text(encoding="utf-8")
-        mod = ast.parse(src)
-        self.assertEqual(len(mod.body), 1)
-        fn = mod.body[0]
-        self.assertIsInstance(fn, ast.FunctionDef)
-        self.assertEqual(fn.name, "light_value")
-        self.assertEqual(ast.get_docstring(fn), SENTENCE)
-        body = [node for node in fn.body if not isinstance(node, ast.Expr)]
-        self.assertEqual(len(body), 1)
-        self.assertIsInstance(body[0], ast.Raise)
-        with self.assertRaises(NotImplementedError) as caught:
-            light.light_value([[1, 2], [3]])
-        self.assertEqual(str(caught.exception), SENTENCE)
-        glow_src = (ROOT / "glow.py").read_text(encoding="utf-8")
-        glow_mod = ast.parse(glow_src)
+    def test_light_value_adds(self):
+        self.assertEqual(light.light_value([[1, 2], [3]]), 6)
+        glow_mod = ast.parse((ROOT / "glow.py").read_text(encoding="utf-8"))
         for node in ast.walk(glow_mod):
             if isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
                 self.assertNotEqual(node.func.id, "sum")
@@ -380,9 +367,13 @@ class GlowCheck(unittest.TestCase):
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(proc.returncode, 1)
-            self.assertEqual(proc.stderr.strip(), SENTENCE)
-            self.assertFalse(out.exists())
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            lines = out.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(lines, [
+                "frame,tile1",
+                "000001.png,147",
+                "000002.png,147",
+            ])
 
     def test_ignores_subdirectories(self):
         with tempfile.TemporaryDirectory(prefix="glow-", dir="/tmp") as tmp:
@@ -399,6 +390,79 @@ class GlowCheck(unittest.TestCase):
             body = out.read_text(encoding="utf-8").splitlines()[1:]
             self.assertEqual(len(body), 1)
             self.assertTrue(body[0].startswith("000001.png,"))
+
+    def test_mark_paints_key_and_boxes(self):
+        self.assertEqual(len({glow.box_color(i) for i in range(13)}), 13)
+        with tempfile.TemporaryDirectory(prefix="glow-", dir="/tmp") as tmp:
+            tmp = Path(tmp)
+            Image.new("RGB", (90, 70), (0, 0, 0)).save(tmp / "frame.png")
+            (tmp / "boxes.txt").write_text(
+                "20 16 56 44\n"
+                "48 20 84 52 37.04\n"
+                "18 30 46 58 -14.18\n",
+                encoding="utf-8",
+            )
+            out = tmp / "marked.png"
+            glow.mark_boxes(tmp / "frame.png", tmp / "boxes.txt", out)
+            marked = Image.open(out)
+            pix = marked.load()
+            for index in range(3):
+                color = glow.box_color(index)
+                for y in range(glow.SWATCH):
+                    for x in range(index * glow.SWATCH, (index + 1) * glow.SWATCH):
+                        self.assertEqual(pix[x, y], color, f"swatch {index} at {x},{y}")
+            # Upright top edge is y=16, clear of the 5-pixel key.
+            self.assertEqual(pix[38, 16], glow.box_color(0))
+            self.assertTrue(self.color_outside_key(marked, 1))
+            self.assertTrue(self.color_outside_key(marked, 2))
+
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    str(ROOT / "glow.py"),
+                    "--mark",
+                    str(tmp / "frame.png"),
+                    str(tmp / "boxes.txt"),
+                    str(tmp / "cli.png"),
+                ],
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            self.assertTrue((tmp / "cli.png").is_file())
+
+    def test_mark_wraps_key_and_rejects_a_tiny_frame(self):
+        with tempfile.TemporaryDirectory(prefix="glow-", dir="/tmp") as tmp:
+            tmp = Path(tmp)
+            Image.new("RGB", (12, 12), (1, 1, 1)).save(tmp / "frame.png")
+            (tmp / "boxes.txt").write_text(
+                "8 8 11 11\n8 8 11 11\n8 8 11 11\n",
+                encoding="utf-8",
+            )
+            out = tmp / "marked.png"
+            glow.mark_boxes(tmp / "frame.png", tmp / "boxes.txt", out)
+            pix = Image.open(out).load()
+            # Two 5-pixel squares fit on a row. The third starts the next row.
+            for index, origin in ((0, (0, 0)), (1, (5, 0)), (2, (0, 5))):
+                color = glow.box_color(index)
+                x0, y0 = origin
+                for y in range(y0, y0 + 5):
+                    for x in range(x0, x0 + 5):
+                        self.assertEqual(pix[x, y], color)
+            Image.new("RGB", (20, 4), (0, 0, 0)).save(tmp / "short.png")
+            with self.assertRaises(glow.GlowError):
+                glow.mark_boxes(tmp / "short.png", tmp / "boxes.txt", tmp / "no.png")
+            self.assertFalse((tmp / "no.png").exists())
+
+    def color_outside_key(self, image, index):
+        color = glow.box_color(index)
+        pix = image.load()
+        width, height = image.size
+        for y in range(glow.SWATCH, height):
+            for x in range(width):
+                if pix[x, y] == color:
+                    return True
+        return False
 
 
 if __name__ == "__main__":

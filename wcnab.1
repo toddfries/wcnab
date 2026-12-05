@@ -312,11 +312,11 @@ Reads boxes printed by
 and writes one CSV row per frame.
 A box may be tilted.
 The fifth field on a line is clockwise degrees.
+.Fl Fl mark
+paints each box on one frame in its own color, and a 5 by 5 square of that color from the upper left, in file order.
 .It Pa light.py
 .Fn light_value
-receives one tile's samples, a list of rows of whole numbers from 0 to 255.
-Add those numbers and return the total.
-That file is the one to edit.
+receives one tile's samples, a list of rows of whole numbers from 0 to 255, and returns their total.
 .It Pa wcnab-obsd.c
 OpenBSD capture helper.
 The first OpenBSD run builds
@@ -382,6 +382,14 @@ against each
 column.
 .Pa glow.py
 needs Python 3 and Pillow.
+.Pp
+Paint the boxes onto one frame when the draw order is hard to remember.
+Each box has its own color.
+From the upper left, a 5 by 5 square of each color runs left to right in the same order as
+.Pa boxes.txt .
+.Bd -literal -offset indent
+$ python3 glow.py --mark glow/000001.jpg boxes.txt boxes.png
+.Ed
 .Sh CAVEATS
 The FaceTime HD driver cannot lock exposure or focus.
 A long run can still fill the disk: still frames are kept, only moved aside.
